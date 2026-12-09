@@ -137,3 +137,14 @@ Conserva tu .env original. En Render puedes definir PUBLIC_BASE_URL con la URL H
 - Compra: confirma una reserva y abre Mis compras > Ver comprobante y QR.
 - Las fichas de reserva y compra requieren sesión del titular o administrador; prueba también con una cuenta distinta (debe recibir 403).
 - No se requiere migración de documentos. Los QR se generan al solicitarse.
+
+## SmartPass 360 — recogida de calzado
+La compra confirmada genera un pase con token aleatorio y folio único, válido 48 horas. Los pedidos anteriores conservan su comprobante original; no se emiten pases retroactivos. El administrador valida una sola vez mediante una actualización atómica en MongoDB. Cancelar el pase no revierte la compra ni devuelve stock.
+
+Rutas: `GET /pase/<token>`, `GET /api/pase/<token>`, `GET /pase/<token>/qr.png`, `GET /escaner`, `POST /api/validar-pase`, `GET /tablero`, `GET /api/estadisticas`, `POST /pase/cancelar/<token>`.
+
+Innovación: compartir, imprimir y actualizar visualmente el estado del pase cada 5 segundos. PWA: manifest, iconos y service worker con pantalla sin conexión; no permite validar offline. Cámara mediante BarcodeDetector en navegadores compatibles; alternativa manual por folio/token/enlace.
+
+Pruebas: confirmar compra nueva, abrir pase en celular, validar como administrador, comprobar UTILIZADO y repetir escaneo (rechazado), cancelar otro pase y comprobar rechazo, probar vencimiento con un pase de prueba y fecha pasada, revisar tablero, instalar desde navegador HTTPS y desconectar internet. No publicar credenciales. Configurar PUBLIC_BASE_URL con la URL HTTPS de Render.
+
+Para publicar sin alterar main: `git switch -c smartpass-360`, `git add .`, `git status`, `git commit -m "Integra SmartPass 360"`, `git push -u origin smartpass-360`. Seleccionar esa rama en Render. Copiar las variables privadas al .env local y a Render.

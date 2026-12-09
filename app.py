@@ -1,3 +1,5 @@
+import secrets
+from smartpass import campos_pase, actualizar_vencidos, validar, ESTADOS
 import os
 import uuid
 from io import BytesIO
@@ -87,6 +89,8 @@ def inicializar():
     reservas.create_index([('reserva_id',ASCENDING),('estado',ASCENDING)])
     reservas.create_index([('estado',ASCENDING),('vence_en',ASCENDING)])
     pedidos.create_index('reserva_doc_id', unique=True)
+    pedidos.create_index('qr_token', unique=True, sparse=True)
+    pedidos.create_index('folio_publico', unique=True, sparse=True)
     # Inicializa documentos anteriores sin alterar cantidades existentes.
     productos.update_many({'reservadas': {'$exists': False}}, {'$set': {'reservadas':0}})
 
@@ -122,7 +126,7 @@ def preparar():
 
 @app.context_processor
 def contexto():
-    return dict(usuario=usuario_actual(), carrito_count=sum(session.get('carrito',{}).values()))
+    return dict(csrf_token=session.setdefault('csrf_token', secrets.token_hex(32)), usuario=usuario_actual(), carrito_count=sum(session.get('carrito',{}).values()))
 
 
 @app.route('/')
@@ -206,7 +210,8 @@ def cerrar_reserva(accion):
                     if accion=='confirmar': cambio['existencias']=-item['cantidad']
                     productos.update_one({'_id':item['producto_id']},{'$inc':cambio},session=s)
                 if accion=='confirmar':
-                    pedidos.insert_one(dict(reserva_doc_id=r['_id'], usuario_id=r['usuario_id'], items=r['items'], total=r['total'], fecha=ahora(), estado='Simulada'),session=s)
+                    pid=ObjectId(); fecha=ahora()
+                    pedidos.insert_one(dict(_id=pid, reserva_doc_id=r['_id'], usuario_id=r['usuario_id'], items=r['items'], total=r['total'], fecha=fecha, estado='Simulada', **campos_pase(pid, fecha)),session=s)
         if accion=='confirmar': session['carrito']={}
         flash('¡Compra simulada confirmada! No se realizó ningún cobro.' if accion=='confirmar' else 'Reserva cancelada. Existencias devueltas.', 'success')
         return redirect(url_for('mis_compras') if accion=='confirmar' else url_for('carrito'))
@@ -229,6 +234,7 @@ def cancelar(): return cerrar_reserva('cancelar')
 @app.route('/mis-compras')
 @login_required
 def mis_compras():
+    actualizar_vencidos(pedidos)
     return render_template('compras.html', pedidos=list(pedidos.find({'usuario_id':oid(session['usuario_id'])}).sort('fecha',-1)))
 
 
@@ -375,6 +381,7 @@ def ficha_reserva(id):
 @login_required
 def comprobante(id):
     doc = qr_documento(pedidos, id)
+    if doc.get('qr_token'): return redirect(url_for('pase',token=doc['qr_token']))
     return render_template('ficha_qr.html', doc=doc, tipo='compra', id=id)
 
 
@@ -402,6 +409,75 @@ def codigo_qr(tipo, id):
 @app.errorhandler(404)
 def error(e):return render_template('error.html',mensaje=str(e)),e.code
 
+
+def csrf_valido():
+    token=session.get('csrf_token','')
+    return bool(token and secrets.compare_digest(token,request.headers.get('X-CSRF-Token','') or request.form.get('_csrf','')))
+
+@app.get('/pase/<token>')
+def pase(token):
+    actualizar_vencidos(pedidos)
+    doc=pedidos.find_one({'qr_token':token})
+    if not doc: abort(404)
+    return render_template('pase.html',doc=doc)
+
+@app.get('/api/pase/<token>')
+def api_pase(token):
+    actualizar_vencidos(pedidos)
+    p=pedidos.find_one({'qr_token':token})
+    if not p: return jsonify(estado='NO ENCONTRADO'),404
+    return jsonify(estado=p['estado_pase'],folio=p['folio_publico'],vence_en=p['pase_vence_en'].isoformat())
+
+@app.get('/pase/<token>/qr.png')
+def pase_qr(token):
+    if not pedidos.find_one({'qr_token':token}): abort(404)
+    base=os.getenv('PUBLIC_BASE_URL','').rstrip('/')
+    link=base+url_for('pase',token=token) if base else url_for('pase',token=token,_external=True,_scheme='https' if os.getenv('RENDER')=='true' else request.scheme)
+    b=BytesIO(); qrcode.make(link).save(b,format='PNG'); b.seek(0)
+    return send_file(b,mimetype='image/png',max_age=0)
+
+@app.get('/escaner')
+@admin_required
+def escaner(): return render_template('escaner.html')
+
+@app.post('/api/validar-pase')
+def validar_pase():
+    u=usuario_actual()
+    if not u or not u.get('admin'): return jsonify(estado='ACCESO DENEGADO'),403
+    if not csrf_valido(): return jsonify(estado='CSRF INVALIDO'),400
+    d=request.get_json(silent=True)
+    if not isinstance(d,dict) or not isinstance(d.get('valor'),str): return jsonify(estado='INVALIDO'),400
+    resultado,codigo=validar(pedidos,d['valor'],str(u['_id']))
+    return jsonify(resultado),codigo
+
+@app.post('/pase/cancelar/<token>')
+@admin_required
+def cancelar_pase(token):
+    if not csrf_valido(): abort(403)
+    actualizar_vencidos(pedidos)
+    r=pedidos.update_one({'qr_token':token,'estado_pase':'ACTIVO','pase_vence_en':{'$gt':ahora()}},{'$set':{'estado_pase':'CANCELADO','cancelado_en':ahora()}})
+    flash('Pase cancelado; la compra permanece registrada.' if r.modified_count else 'El pase no está activo.','warning')
+    return redirect(url_for('tablero'))
+
+def resumen():
+    actualizar_vencidos(pedidos)
+    estados={e:0 for e in ESTADOS}
+    for d in pedidos.aggregate([{'$match':{'estado_pase':{'$in':list(ESTADOS)}}},{'$group':{'_id':'$estado_pase','n':{'$sum':1}}}]): estados[d['_id']]=d['n']
+    top=list(pedidos.aggregate([{'$match':{'estado_pase':{'$in':list(ESTADOS)}}},{'$unwind':'$items'},{'$group':{'_id':'$items.nombre','n':{'$sum':'$items.cantidad'}}},{'$sort':{'n':-1}},{'$limit':1}]))
+    ultimos=[dict(folio=p['folio_publico'],estado=p['estado_pase'],hora=p['validado_en'].isoformat()) for p in pedidos.find({'validado_en':{'$exists':True}}).sort('validado_en',-1).limit(20)]
+    return dict(estados=estados,total=sum(estados.values()),top=top[0]['_id'] if top else 'Sin datos',ultimos=ultimos,actualizado=ahora().isoformat())
+
+@app.get('/api/estadisticas')
+@admin_required
+def estadisticas(): return jsonify(resumen())
+
+@app.get('/tablero')
+@admin_required
+def tablero(): return render_template('tablero.html',**resumen(),activos=list(pedidos.find({'estado_pase':'ACTIVO'}).sort('fecha',-1).limit(50)))
+
+@app.get('/sw.js')
+def service_worker():
+    r=app.send_static_file('sw.js'); r.headers['Cache-Control']='no-cache'; return r
 
 if __name__=='__main__':
     inicializar()
